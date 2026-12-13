@@ -1,199 +1,144 @@
-# brouter-helm-chart
+# BRouter Helm chart
 
-A Helm chart for deploying [BRouter](https://github.com/abrensch/brouter) to Kubernetes.
+A Helm chart for [BRouter](https://github.com/abrensch/brouter), the configurable OSM-based routing engine (bicycle, MTB, hiking, ...), plus the container image it runs.
 
-This chart packages the official `joeakeem/brouter` container image and exposes it via a `Service`, with optional `Ingress` or Gateway API `HTTPRoute`.
+- Routing segments (`.rd5`) are downloaded from [brouter.de](https://brouter.de/brouter/segments4/) (or your own mirror) onto a volume and **kept up to date by a CronJob**; BRouter mounts them read-only
+- The profiles shipped with BRouter come from the image and always match its `lookups.dat`; your own profiles are added file by file
+- Profile uploads (unauthenticated in BRouter) are **off by default**; Ingress/HTTPRoute only publish the routing endpoint
+- Hardened by default: non-root (uid 1000), read-only root filesystem, no capabilities, seccomp `RuntimeDefault`, no service account token
+- Startup/readiness probes compute a real route, so a pod only gets traffic once segments and profiles work
+- Optional Ingress, Gateway API `HTTPRoute`, HPA, PodDisruptionBudget, NetworkPolicy
+- Unit tests (helm-unittest), kubeconform, `helm test` that computes a route, and a CI that installs the chart in kind with a real segment
+- Published as a cosign-signed OCI artifact, no Helm repository needed
 
-## Prerequisites
-- Kubernetes 1.25+
-- Helm 3.8+
-- (Optional) Ingress controller if you enable `ingress.enabled`
-- (Optional) Gateway API CRDs and a controller if you enable `httpRoute.enabled`
+| Chart | BRouter | Image | Kubernetes |
+|---|---|---|---|
+| 1.0.0 | v1.7.10 | `ghcr.io/joe-akeem/brouter:v1.7.10` | >= 1.27 |
 
-## Quick start
+## Install
 
-### 1) Add the Helm repo
-The chart is published to GitHub Pages by the automated workflow.
-
-Replace `<OWNER>` with your GitHub username or org name if you are using this repository as-is.
-
-```bash
-helm repo add brouter https://<OWNER>.github.io/brouter-helm-chart
-helm repo update
+```sh
+helm install brouter oci://ghcr.io/joe-akeem/charts/brouter --version 1.0.0
+kubectl port-forward svc/brouter 17777:17777
+curl "http://localhost:17777/brouter?lonlats=8.5310,47.3660%7C8.5390,47.3700&profile=trekking&format=geojson"
 ```
 
-If you are testing locally without a repo, you can also install from the chart directory:
+With the defaults, every pod downloads the tile `E5_N45` (5–10° E, 45–50° N: most of Switzerland, the western Alps) into an `emptyDir` on start. For anything beyond a test, use a volume (next section).
 
-```bash
-helm install brouter ./brouter --namespace brouter --create-namespace
+## Routing segments
+
+BRouter needs the segment files covering your routing area: 5×5° tiles named after their south-west corner, e.g. `E5_N45` covers 5–10° E, 45–50° N. List them in `segments.tiles` and keep `probeRoute` inside them, with both points on a routable way (a point next to a railway or river yields `400 no track found`, and the pod never becomes ready).
+
+```yaml
+segments:
+  tiles: [E5_N45, E10_N45]          # all of Switzerland
+  volume:
+    create:
+      enabled: true                 # or existingClaim: my-pvc, or nfs: {server: ..., path: ...}
+      size: 2Gi
+  update:
+    enabled: true                   # weekly refresh, Mondays 03:17
+    timeZone: Europe/Zurich
 ```
 
-### 2) Install
+- **Init container** (`segments.download.enabled`, default on): downloads tiles that are missing on the volume, so the first start on an empty volume works. Existing tiles are not touched, pod restarts download nothing.
+- **CronJob** (`segments.update.enabled`): refreshes all tiles. Requests send `If-Modified-Since`, so unchanged files are not transferred. A new file is downloaded next to the old one, checked (`segments.minBytes`) and renamed into place. BRouter opens the segment files per request, so running pods use the new data without a restart.
+- **Volume:** one of `existingClaim`, `nfs` or `create` (PVC kept on uninstall). The download runs as uid 1000; the chart sets `fsGroup: 1000`, but on NFS the exported directory itself must be writable for uid 1000. BRouter pods mount it read-only. For several replicas on different nodes use `ReadWriteMany` (or NFS).
+- **Without a volume**, an `emptyDir` is used and the CronJob is not available.
+- **Own segment pipeline:** write the files into the same volume and set `segments.update.enabled: false` (and `segments.download.enabled: false` once the volume is filled). Self-built segments with a custom lookup table also need that `lookups.dat` (see below).
+- The download runs in `curlimages/curl` (`segments.image`); `segments.baseUrl` points to any server with the same layout.
 
-Install with defaults (ClusterIP service, no ingress):
+## Profiles
 
-```bash
-helm install brouter brouter/brouter \
-  --namespace brouter \
-  --create-namespace
+The profiles shipped with BRouter (`trekking`, `fastbike`, `mtb`, `hiking-mountain`, ...) and `lookups.dat` come from the image. Add your own with `profiles.extra` (file name → content):
+
+```yaml
+profiles:
+  extra:
+    my-mtb.brf: |
+      ---context:global
+      ...
 ```
 
-Specify an image tag (defaults to the chart `appVersion`, currently `v1.7.8`):
+or from an existing ConfigMap (`profiles.existingConfigMap` plus the keys in `profiles.existingConfigMapKeys`). Each file is mounted into `/profiles2` on its own, next to the shipped ones; use it as `profile=my-mtb`. A file named like a shipped one replaces it, which is how you bring a different `lookups.dat`. Pods are restarted when the profiles change.
 
-```bash
-helm install brouter brouter/brouter \
-  --namespace brouter \
-  --create-namespace \
-  --set image.tag=v1.7.8
-```
+Profiles written for an older `lookups.dat` may reference tags or values that are no longer primary; check them after every BRouter update (the startup probe only tests `probeRoute.profile`).
 
-### 3) Upgrade
-```bash
-helm upgrade brouter brouter/brouter -n brouter
-```
+## Profile uploads (off by default)
 
-### 4) Uninstall
-```bash
-helm uninstall brouter -n brouter
-```
+BRouter's `POST /brouter/profile` (used by [brouter-web](https://github.com/nrenner/brouter-web)) stores a profile and returns an id for `profile=custom_<id>`. It has no authentication, never deletes uploads and lets anyone overwrite an upload by its id. The chart therefore:
 
-## Common configurations
+- publishes only `/brouter` (`pathType: Exact`) through the Ingress/HTTPRoute, so `/brouter/profile` and `/brouter/suspects` stay cluster-internal;
+- has no writable profile directory by default, so uploads fail even inside the cluster.
 
-Create a `my-values.yaml` and pass it with `-f my-values.yaml`.
+`customProfiles.enabled: true` mounts a writable directory at `/profiles2/customprofiles` (`existingClaim`, otherwise an `emptyDir` that only works with one replica). `customProfiles.expose: true` also publishes `/brouter/profile`, `customProfiles.cleanup` deletes old uploads.
 
-### 1) Expose via Ingress
+## Sizing
+
+`brouter.maxThreads` (default 4) requests run in parallel, further requests wait. The heap follows the memory limit (`-XX:MaxRAMPercentage=75`). Measured in kind with `E5_N45`: three long routes across Switzerland in parallel (Geneva–St. Moritz with `mtb` and `trekking`, Bern–Lugano with `fastbike`) peaked at about 560 MiB with a 768 MiB limit, the longest took 39 s. The default (512 MiB request, 1 GiB limit) leaves room for four such requests. `-DmaxRunningTime` (seconds, in `brouter.javaOpts`, default 60) cuts off slower requests.
+
+Segment files are large (`E5_N45` about 250 MB, `E10_N45` about 200 MB, December 2026); a refresh briefly needs space for one extra tile.
+
+## Exposing the service
+
 ```yaml
 ingress:
   enabled: true
-  className: nginx
+  className: traefik
   hosts:
     - host: brouter.example.com
       paths:
-        - path: /
-          pathType: ImplementationSpecific
-  tls:
-    - secretName: brouter-tls
-      hosts:
-        - brouter.example.com
+        - path: /brouter
+          pathType: Exact
 ```
 
-Install/upgrade with:
-```bash
-helm upgrade --install brouter brouter/brouter -n brouter -f my-values.yaml
+Or `httpRoute.enabled: true` with your `parentRefs` and `hostnames`.
+
+## Image
+
+BRouter has not published release images since v1.7.8, so this repository builds `ghcr.io/joe-akeem/brouter` from the sources of a release tag ([`image/Dockerfile`](image/Dockerfile), amd64 and arm64, signed with cosign). It follows the upstream `Dockerfile` on `master`: Temurin 17 JRE, user `brouter` (uid/gid 1000), profiles in `/profiles2`, and a `server.sh` that reads `JAVA_OPTS`, `MAXTHREADS` and `PORT` from the environment. The chart will switch back to `ghcr.io/abrensch/brouter` once upstream publishes release images again.
+
+## Verifying signatures
+
+```sh
+cosign verify ghcr.io/joe-akeem/charts/brouter:1.0.0 \
+  --certificate-identity-regexp '^https://github.com/joe-akeem/brouter-helm-chart/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+cosign verify ghcr.io/joe-akeem/brouter:v1.7.10 \
+  --certificate-identity-regexp '^https://github.com/joe-akeem/brouter-helm-chart/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-### 2) Expose via Gateway API HTTPRoute
-Requires Gateway API CRDs and a `Gateway` present.
+## Upgrading from 0.x
 
-```yaml
-httpRoute:
-  enabled: true
-  parentRefs:
-    - name: gateway
-      sectionName: http
-  hostnames:
-    - brouter.example.com
-  rules:
-    - matches:
-        - path:
-            type: PathPrefix
-            value: /
+Chart 1.0.0 is a rewrite:
+- The chart lives in `charts/brouter` and is published as an OCI artifact instead of a GitHub Pages repository.
+- Image `ghcr.io/joe-akeem/brouter` (was `joeakeem/brouter` on Docker Hub), BRouter v1.7.10 (was v1.7.9).
+- The chart no longer bundles profiles and no longer replaces `/profiles2`: the shipped profiles and `lookups.dat` come from the image. `profiles2.existingConfigMap` becomes `profiles.existingConfigMap` plus `profiles.existingConfigMapKeys` (do not include an old `lookups.dat`).
+- Segments: `initContainers` with `wget` is replaced by `segments.*`. `volumes`/`volumeMounts`/`initContainers` are now empty escape hatches.
+- Uploads are off; the old `emptyDir` at `/profiles2/customprofiles` is gone (`customProfiles.*`).
+- Hardened security context, resources and JVM options by default; `strategy` is empty (no `maxSurge: 0` needed with a volume).
+
+## Development
+
+```sh
+helm plugin install https://github.com/helm-unittest/helm-unittest --verify=false   # needs Helm 4
+helm unittest charts/brouter
+helm lint charts/brouter -f charts/brouter/ci/full-values.yaml
+helm template t charts/brouter -f charts/brouter/ci/full-values.yaml
+shellcheck --shell=sh charts/brouter/files/sync-segments.sh image/server.sh
+docker build -t brouter-ci:ci image
 ```
 
-### 3) Autoscaling (HPA)
-```yaml
-autoscaling:
-  enabled: true
-  minReplicas: 2
-  maxReplicas: 10
-  targetCPUUtilizationPercentage: 80
-```
+CI (`.github/workflows/ci.yaml`) lints and renders on Helm 3 and Helm 4, runs the unit tests, validates the manifests with kubeconform and shellcheck, builds the image and installs the chart in kind with the real `E5_N45` segment (fetched from brouter.de once a week and served from the runner): `emptyDir` with download on start, a PVC with the update CronJob (expects "unchanged") and an extra profile from a ConfigMap, a blocked upload, and uploads enabled. `helm test` computes a route each time. NFS, Ingress and HTTPRoute are covered by unit tests and schema validation only.
 
-### 4) Resources
-```yaml
-resources:
-  requests:
-    cpu: 100m
-    memory: 256Mi
-  limits:
-    cpu: 500m
-    memory: 512Mi
-```
+### Releasing
 
-### 6) Image settings
-```yaml
-image:
-  repository: joeakeem/brouter
-  pullPolicy: IfNotPresent
-  # tag defaults to the chart appVersion if empty
-  tag: "v1.7.8"
-```
+- **Image:** bump `BROUTER_VERSION` and `BROUTER_COMMIT` in `image/Dockerfile` and merge. The `Image` workflow pushes `<version>` and `<version>-<commit>`. New packages on GHCR are private until made public.
+- **Chart:** bump `version` (and `appVersion` to the new image tag) in `charts/brouter/Chart.yaml`, update `CHANGELOG.md`, merge, then push the tag `v<version>`. The `Release` workflow checks the tag, runs lint and unit tests, pushes `oci://ghcr.io/<owner>/charts/brouter`, signs it and creates a GitHub release.
 
-### 7) Extra volumes and mounts
-```yaml
-volumes:
-  - name: data
-    emptyDir: {}
-volumeMounts:
-  - name: data
-    mountPath: /data
-```
+Renovate proposes new BRouter tags and image versions (`renovate.json`), Dependabot updates GitHub Actions.
 
-### 8) Routing profiles (ConfigMap)
+## License
 
-The chart bundles the standard BRouter routing profiles (`.brf` files and `lookups.dat`) directly from the upstream release. They are stored in `brouter/profiles2/` and shipped as a Kubernetes ConfigMap named `<release>-profiles2`, which is mounted read-only at `/profiles2` inside the container. No network access is required at pod startup for profiles.
-
-To add or replace profiles, place your `.brf` files in a local copy of `brouter/profiles2/` and reinstall/upgrade the chart from that directory. The ConfigMap is rebuilt automatically from all files in that folder.
-
-### 9) Routing segments (init container)
-
-Routing segment files (`.rd5`) are binary and too large for a ConfigMap, so they are still downloaded by an init container at pod startup. Override `initContainers` in your values to fetch the segment(s) covering your area:
-
-```yaml
-initContainers:
-  - name: download-segments
-    image: busybox:latest
-    command: [ 'sh', '-c', 'wget -P /segments4 https://brouter.de/brouter/segments4/E5_N45.rd5' ]
-    resources:
-      requests:
-        ephemeral-storage: 400Mi
-    volumeMounts:
-      - name: segments4
-        mountPath: /segments4
-```
-
-Download URLs for other regions are listed at `https://brouter.de/brouter/segments4/`. Use `https://srtm.csi.cgiar.org/srtmdata/` to find the tile(s) covering your area.
-
-## All configurable values
-The chart supports the following top-level values (see `brouter/values.yaml` for the full list and inline docs):
-
-- `replicaCount` (number)
-- `image.repository`, `image.tag`, `image.pullPolicy`
-- `imagePullSecrets` (list)
-- `nameOverride`, `fullnameOverride`
-- `serviceAccount.*`
-- `podAnnotations`, `podLabels`
-- `podSecurityContext`, `securityContext`
-- `service.type`, `service.port`
-- `ingress.*`
-- `httpRoute.*`
-- `resources`
-- `livenessProbe`, `readinessProbe`
-- `autoscaling.*`
-- `volumes`, `volumeMounts`
-- `nodeSelector`, `tolerations`, `affinity`
-- `initContainers`
-
-## Repository and releases
-This repository uses the official `helm/chart-releaser-action` to package the chart and publish it to the `gh-pages` branch. New chart versions are created from Git tags/versions and become available at:
-
-```
-https://<OWNER>.github.io/brouter-helm-chart
-```
-
-If you use a custom domain, set the `charts_repo_url` accordingly and update the `helm repo add` URL.
-
-## Troubleshooting
-- Run `kubectl get pods -n brouter` and check pod logs with `kubectl logs -n brouter deploy/brouter`.
-- Ensure your Ingress controller or Gateway is installed and configured if exposing externally.
-- If pulling images from a private registry, configure `imagePullSecrets` and reference it under `values.yaml:imagePullSecrets`.
+The chart and the image build files are licensed under the Apache License 2.0 (see [LICENSE](LICENSE)). BRouter is licensed under the MIT License; `image/server.sh` is taken from BRouter.

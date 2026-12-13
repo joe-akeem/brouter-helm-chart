@@ -1,0 +1,68 @@
+suite: segments
+templates:
+  - templates/cronjob-segments.yaml
+  - templates/pvc-segments.yaml
+  - templates/configmap-scripts.yaml
+tests:
+  - it: renders no CronJob and no PVC by default
+    templates:
+      - templates/cronjob-segments.yaml
+      - templates/pvc-segments.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: ships the download script
+    template: templates/configmap-scripts.yaml
+    asserts:
+      - matchRegex:
+          path: data["sync-segments.sh"]
+          pattern: "mv -f \"\\$tmp\" \"\\$target\""
+
+  - it: runs the update job against the volume
+    template: templates/cronjob-segments.yaml
+    set:
+      segments.volume.existingClaim: segs
+      segments.update.enabled: true
+      segments.update.timeZone: Europe/Zurich
+    asserts:
+      - equal:
+          path: spec.schedule
+          value: "17 3 * * 1"
+      - equal:
+          path: spec.timeZone
+          value: Europe/Zurich
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command
+          value: [sh, /scripts/sync-segments.sh, update]
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: segments, persistentVolumeClaim: {claimName: segs}}
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken
+          value: false
+
+  - it: creates a kept PVC
+    template: templates/pvc-segments.yaml
+    set:
+      segments.volume.create:
+        enabled: true
+        storageClassName: nfs
+        accessModes: [ReadWriteMany]
+        size: 3Gi
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+      - equal:
+          path: spec.storageClassName
+          value: nfs
+      - equal:
+          path: spec.resources.requests.storage
+          value: 3Gi
+      - equal:
+          path: spec.accessModes
+          value: [ReadWriteMany]

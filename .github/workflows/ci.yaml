@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CHART: charts/brouter
+  # Real segment from brouter.de, cached for a week so CI does not hit the server on every run.
+  TILE: E5_N45
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        helm: [v3.16.4, v4.1.4]
+    name: lint (helm ${{ matrix.helm }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ matrix.helm }}
+      - name: helm lint
+        run: |
+          helm lint $CHART
+          helm lint $CHART -f $CHART/ci/kind-values.yaml
+          helm lint $CHART -f $CHART/ci/full-values.yaml
+      - name: Unit tests (helm-unittest, needs Helm 4)
+        if: startsWith(matrix.helm, 'v4')
+        run: |
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.3.0 --verify=false
+          helm unittest $CHART
+      - name: Render all value sets
+        run: |
+          helm template t $CHART > /dev/null
+          helm template t $CHART -f $CHART/ci/full-values.yaml > rendered.yaml
+      - name: Validate manifests (kubeconform, including Gateway API CRDs)
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
+          ./kubeconform -strict -summary \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            rendered.yaml
+      - name: Check the download script
+        run: shellcheck --shell=sh $CHART/files/sync-segments.sh image/server.sh
+
+  kind:
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.1.4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: image
+          load: true
+          tags: brouter-ci:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Week number for the segment cache
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: segments
+          key: segments-${{ env.TILE }}-${{ steps.week.outputs.week }}
+      - name: Download the segment (once per week)
+        run: |
+          mkdir -p segments
+          test -s segments/$TILE.rd5 || curl -fsSL --retry 3 -o segments/$TILE.rd5 https://brouter.de/brouter/segments4/$TILE.rd5
+          ls -l segments
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: ci
+      - name: Load the image and serve the segment to the cluster
+        run: |
+          kind load docker-image brouter-ci:ci --name ci
+          # The kind node reaches the runner through the gateway of the "kind" Docker network.
+          gw=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' | tr ' ' '\n' | grep -F . | head -1)
+          (cd segments && nohup python3 -m http.server 8000 --bind 0.0.0.0 > ../http.log 2>&1 &)
+          echo "SEGMENTS_URL=http://$gw:8000" >> "$GITHUB_ENV"
+      - name: "Install: emptyDir, segments downloaded on start"
+        run: |
+          helm upgrade --install t $CHART -n smoke --create-namespace \
+            -f $CHART/ci/kind-values.yaml --set segments.baseUrl=$SEGMENTS_URL \
+            --wait --timeout 5m
+          helm test t -n smoke --logs
+      - name: "Install: PVC, update job, extra profile"
+        run: |
+          kubectl -n smoke create configmap my-profiles \
+            --from-literal=shortest-ci.brf="$(docker run --rm --entrypoint cat brouter-ci:ci /profiles2/shortest.brf)"
+          helm upgrade --install t $CHART -n smoke \
+            -f $CHART/ci/kind-values.yaml --set segments.baseUrl=$SEGMENTS_URL \
+            --set segments.volume.create.enabled=true \
+            --set segments.update.enabled=true \
+            --set profiles.existingConfigMap=my-profiles \
+            --set 'profiles.existingConfigMapKeys={shortest-ci.brf}' \
+            --wait --timeout 5m
+          helm test t -n smoke --logs
+          # The update job finds the tile unchanged (If-Modified-Since -> 304).
+          kubectl -n smoke create job upd --from=cronjob/t-brouter-segments
+          kubectl -n smoke wait --for=condition=complete job/upd --timeout=5m
+          kubectl -n smoke logs job/upd | tee upd.log
+          grep -q "E5_N45: unchanged" upd.log
+          kubectl -n smoke rollout status deploy/t-brouter --timeout=5m
+          kubectl -n smoke port-forward svc/t-brouter 17777:17777 &
+          trap 'kill $!' EXIT
+          sleep 3
+          route() { curl -sf "http://localhost:17777/brouter?lonlats=8.5310,47.3660%7C8.5390,47.3700&profile=$1&format=geojson"; }
+          route shortest-ci | grep -q FeatureCollection
+          route trekking | grep -q FeatureCollection
+          # Uploads are not possible by default (read-only filesystem).
+          ! curl -sf -X POST --data-binary @<(docker run --rm --entrypoint cat brouter-ci:ci /profiles2/trekking.brf) \
+            http://localhost:17777/brouter/profile | grep -q '"profileid"'
+      - name: "Install: profile uploads enabled"
+        run: |
+          helm upgrade --install t $CHART -n smoke \
+            -f $CHART/ci/kind-values.yaml --set segments.baseUrl=$SEGMENTS_URL \
+            --set segments.volume.create.enabled=true \
+            --set customProfiles.enabled=true \
+            --wait --timeout 5m
+          kubectl -n smoke rollout status deploy/t-brouter --timeout=5m
+          kubectl -n smoke port-forward svc/t-brouter 17777:17777 &
+          trap 'kill $!' EXIT
+          sleep 3
+          id=$(docker run --rm --entrypoint cat brouter-ci:ci /profiles2/trekking.brf \
+            | curl -sf -X POST --data-binary @- http://localhost:17777/brouter/profile \
+            | sed -n 's/.*"profileid": *"\([^"]*\)".*/\1/p')
+          test -n "$id"
+          curl -sf "http://localhost:17777/brouter?lonlats=8.5310,47.3660%7C8.5390,47.3700&profile=$id&format=geojson" | grep -q FeatureCollection
+      - name: Debug output
+        if: failure()
+        run: |
+          kubectl -n smoke get all,pvc,cm
+          kubectl -n smoke describe pods
+          kubectl -n smoke logs deploy/t-brouter --all-containers --tail=200 || true
+          cat http.log || true

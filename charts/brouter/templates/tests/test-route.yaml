@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "brouter.fullname" . }}-test
+  labels:
+    {{- include "brouter.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: route
+      image: {{ .Values.test.image | quote }}
+      # Computes the probe route and checks that a GeoJSON track comes back. Retries, because right
+      # after a rollout the Service may still route the first connection to a terminating pod.
+      command:
+        - sh
+        - -c
+        - |
+          url="http://{{ include "brouter.fullname" . }}:{{ .Values.service.port }}{{ include "brouter.probePath" . }}"
+          for i in 1 2 3 4 5 6; do
+            wget -q -T 15 -O - "$url" | grep -q '"type": *"FeatureCollection"' && exit 0
+            echo "attempt $i failed"; sleep 5
+          done
+          exit 1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL

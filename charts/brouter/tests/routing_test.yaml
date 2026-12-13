@@ -1,0 +1,73 @@
+suite: routing
+templates:
+  - templates/ingress.yaml
+  - templates/httproute.yaml
+  - templates/tests/test-route.yaml
+tests:
+  - it: publishes only the routing endpoint through the Ingress
+    template: templates/ingress.yaml
+    set:
+      ingress.enabled: true
+    asserts:
+      - equal:
+          path: spec.rules[0].http.paths
+          value:
+            - path: /brouter
+              pathType: Exact
+              backend: {service: {name: RELEASE-NAME-brouter, port: {number: 17777}}}
+
+  - it: does not publish uploads when they are enabled but not exposed
+    template: templates/ingress.yaml
+    set:
+      ingress.enabled: true
+      customProfiles.enabled: true
+    asserts:
+      - lengthEqual:
+          path: spec.rules[0].http.paths
+          count: 1
+
+  - it: publishes uploads through the Ingress when exposed
+    template: templates/ingress.yaml
+    set:
+      ingress.enabled: true
+      customProfiles.enabled: true
+      customProfiles.expose: true
+    asserts:
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /brouter/profile
+            pathType: Prefix
+            backend: {service: {name: RELEASE-NAME-brouter, port: {number: 17777}}}
+
+  - it: matches only /brouter in the HTTPRoute
+    template: templates/httproute.yaml
+    set:
+      httpRoute.enabled: true
+    asserts:
+      - equal:
+          path: spec.rules
+          value:
+            - matches: [{path: {type: Exact, value: /brouter}}]
+              backendRefs: [{name: RELEASE-NAME-brouter, port: 17777}]
+
+  - it: publishes uploads through the HTTPRoute when exposed
+    template: templates/httproute.yaml
+    set:
+      httpRoute.enabled: true
+      customProfiles.enabled: true
+      customProfiles.expose: true
+    asserts:
+      - lengthEqual:
+          path: spec.rules
+          count: 2
+
+  - it: helm test computes the probe route with retries
+    template: templates/tests/test-route.yaml
+    asserts:
+      - matchRegex:
+          path: spec.containers[0].command[2]
+          pattern: "wget -q -T 15 .*\\n.*\\n"
+      - matchRegex:
+          path: spec.containers[0].command[2]
+          pattern: "url=\"http://RELEASE-NAME-brouter:17777/brouter\\?lonlats=8.5310,47.3660%7C8.5390,47.3700&profile=trekking&format=geojson\""

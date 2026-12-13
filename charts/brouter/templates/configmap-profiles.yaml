@@ -1,0 +1,12 @@
+{{- if and .Values.profiles.extra (not .Values.profiles.existingConfigMap) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "brouter.fullname" . }}-profiles
+  labels:
+    {{- include "brouter.labels" . | nindent 4 }}
+data:
+  {{- range $name := include "brouter.profileFiles" . | fromJsonArray }}
+  {{ $name }}: {{ get $.Values.profiles.extra $name | toString | quote }}
+  {{- end }}
+{{- end }}

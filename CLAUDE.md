@@ -1,56 +1,32 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code in this repository.
 
 ## What this is
 
-A Helm chart for deploying [BRouter](https://github.com/abrensch/brouter) (a bicycle routing engine) to Kubernetes. The chart uses the `joeakeem/brouter` container image and is published via GitHub Pages using [chart-releaser](https://github.com/helm/chart-releaser-action).
+A Helm chart for [BRouter](https://github.com/abrensch/brouter) (`charts/brouter`) and the build of its container image (`image/`). Released as OCI artifacts to GHCR: chart `ghcr.io/joe-akeem/charts/brouter`, image `ghcr.io/joe-akeem/brouter`. See `README.md` for the user-facing documentation.
 
-## Common commands
+## Commands
 
-```bash
-# Lint the chart
-helm lint ./brouter
-
-# Dry-run install to inspect rendered manifests
-helm install brouter ./brouter --dry-run --debug
-
-# Install into a cluster
-helm install brouter ./brouter -n brouter --create-namespace
-
-# Run Helm tests against a deployed release
-helm test brouter -n brouter
-
-# Template with custom values file
-helm template brouter ./brouter -f my-values.yaml
+```sh
+helm lint charts/brouter -f charts/brouter/ci/full-values.yaml
+helm unittest charts/brouter                    # helm-unittest plugin, Helm 4
+helm template t charts/brouter -f charts/brouter/ci/full-values.yaml
+shellcheck --shell=sh charts/brouter/files/sync-segments.sh image/server.sh
+docker build -t brouter-ci:ci image
 ```
 
-## Releasing a new version
+## Layout and design
 
-1. Update `version` in `brouter/Chart.yaml` (chart version) and `appVersion` (BRouter upstream version)
-2. Push to `main` — the GitHub Actions workflow (`.github/workflows/release-helm-chart.yaml`) packages and publishes the chart to the `gh-pages` branch automatically
+- `image/Dockerfile`: builds the jar from the upstream tag `BROUTER_VERSION` (checked against `BROUTER_COMMIT`), runtime on Temurin 17 JRE as uid 1000. `image/server.sh` is upstream's `master` version (reads `JAVA_OPTS`, `MAXTHREADS`, `PORT`); the v1.7.10 script hard-codes them.
+- `charts/brouter/files/sync-segments.sh`: segment download (modes `missing` for the init container, `update` for the CronJob). Runs in `curlimages/curl` under BusyBox `sh`: keep it POSIX, no `hostname`, no bashisms.
+- Profiles from the image stay in `/profiles2`; extra profiles are mounted with `subPath` per file. Never mount a volume over `/profiles2`.
+- BRouter resolves uploaded profiles to `<PROFILESPATH>/<CUSTOMPROFILESPATH>` for upload and routing, whether the latter is absolute or relative; the chart mounts `/profiles2/customprofiles` only with `customProfiles.enabled`.
+- BRouter has no health endpoint: startup/readiness use `probeRoute` (a real route), liveness TCP.
+- Ingress/HTTPRoute publish only `/brouter` (`Exact`) unless `customProfiles.expose`.
 
-## Architecture
+## Rules
 
-The chart lives entirely under `brouter/`. Templates follow standard Helm conventions:
-
-- `_helpers.tpl` — shared name/label helpers used by all other templates
-- `deployment.yaml` — the main workload; conditionally omits `replicas` when HPA is enabled
-- `ingress.yaml` / `httproute.yaml` — mutually optional networking layers (classic Ingress vs Gateway API)
-- `hpa.yaml`, `serviceaccount.yaml` — conditionally rendered based on `enabled` flags
-
-### BRouter-specific design decisions
-
-BRouter has no HTTP health endpoint, so probes use TCP socket checks on port 17777.
-
-The chart ships one init container and one ConfigMap for routing data:
-- The `download-segments` init container downloads an `.rd5` routing segment (default: `E5_N45.rd5`) into the `segments4` emptyDir volume at pod startup
-- Routing profiles (`.brf` files + `lookups.dat`) are bundled directly in the chart under `brouter/profiles2/` and shipped as a ConfigMap mounted read-only at `/profiles2`; no network access is needed for profiles at pod startup
-
-The segment URL is configurable in `values.yaml` under `initContainers`. Profile files are versioned with the chart in `brouter/profiles2/`.
-
-### Networking
-
-- The service always exposes port **17777**
-- `ingress.enabled` and `httpRoute.enabled` are mutually exclusive in practice (both can be set but that's unusual)
-- `httpRoute` targets the Gateway API (`gateway.networking.k8s.io/v1`) and requires a compatible controller
+- Pin every image and tool version; no `latest`.
+- Every behaviour change gets a unit test in `charts/brouter/tests/` and a CHANGELOG entry; bump the chart version.
+- A BRouter update needs `BROUTER_VERSION` + `BROUTER_COMMIT` (image), then `appVersion`, and a check that custom profiles still load with the new `lookups.dat`.

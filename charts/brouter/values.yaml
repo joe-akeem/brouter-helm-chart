@@ -1,0 +1,249 @@
+# Default values for the brouter chart.
+
+replicaCount: 1
+
+image:
+  # Built from the upstream sources by this repository (see image/Dockerfile), because upstream has
+  # not published release images since v1.7.8.
+  repository: ghcr.io/joe-akeem/brouter
+  # Defaults to the chart appVersion. Prefer pinning a digest in production.
+  tag: ""
+  # If set, takes precedence over the tag (e.g. "sha256:...").
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# --- BRouter server --------------------------------------------------------
+brouter:
+  # Number of routing requests computed in parallel. Each one needs roughly 100-200 MiB of heap
+  # for long routes, so size `resources.limits.memory` accordingly.
+  maxThreads: 4
+  # JVM options. The heap follows the container memory limit. maxRunningTime is the request
+  # timeout in seconds (0 disables it).
+  javaOpts: >-
+    -XX:MaxRAMPercentage=75.0
+    -XX:+ExitOnOutOfMemoryError
+    -DmaxRunningTime=60
+    -DuseRFCMimeType=false
+  extraEnv: []
+
+# --- Routing profiles ------------------------------------------------------
+# The profiles shipped with BRouter (trekking, fastbike, mtb, ...) and lookups.dat come from the
+# image and always match the BRouter version. Additional profiles are mounted file by file into
+# /profiles2, so they are added next to the shipped ones (a file with the same name replaces the
+# shipped one, e.g. lookups.dat for self-built segments). Use them with `profile=<name>` (without
+# `.brf`). File names: `<name>.brf` or `lookups.dat`.
+profiles:
+  # File name -> content.
+  extra: {}
+  #  my-mtb.brf: |
+  #    ---context:global
+  #    ...
+  # Or an existing ConfigMap; list the keys to mount (each key is a file name).
+  existingConfigMap: ""
+  existingConfigMapKeys: []
+
+# --- Routing segments (.rd5) -----------------------------------------------
+# BRouter needs the segment files covering the routing area (5x5 degree tiles, named after the
+# south-west corner). Overview: https://brouter.de/brouter/segments4/
+segments:
+  tiles:
+    - E5_N45
+  # Source of the segment files (`<baseUrl>/<tile>.rd5`). brouter.de rebuilds them regularly from
+  # the OSM planet.
+  baseUrl: https://brouter.de/brouter/segments4
+
+  # Where the segments are stored. Configure at most one of existingClaim, nfs and create; without
+  # any, an emptyDir is used and every pod downloads its own copy on start. BRouter pods always
+  # mount the volume read-only; only the download init container and the update job write to it
+  # (as uid 1000).
+  volume:
+    existingClaim: ""
+    nfs:
+      server: ""
+      path: ""
+    # Let the chart create a PersistentVolumeClaim (kept on `helm uninstall`). Use ReadWriteMany
+    # for more than one replica on different nodes.
+    create:
+      enabled: false
+      storageClassName: ""
+      accessModes: [ReadWriteOnce]
+      size: 2Gi
+    # Size limit of the emptyDir fallback.
+    emptyDirSizeLimit: 2Gi
+
+  # Init container: downloads tiles that are missing on the volume before BRouter starts.
+  download:
+    enabled: true
+
+  # CronJob: refreshes all tiles on the volume, downloading only files that changed on the server
+  # (If-Modified-Since). Requires a persistent volume (existingClaim, nfs or create). A file is
+  # replaced atomically; running BRouter pods use it for the next request without a restart.
+  update:
+    enabled: false
+    schedule: "17 3 * * 1"
+    timeZone: ""
+    suspend: false
+    activeDeadlineSeconds: 7200
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 64Mi}
+
+  # Image running the download script (needs sh and curl).
+  image:
+    repository: curlimages/curl
+    tag: "8.24.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Downloads below this size are treated as broken and discarded.
+  minBytes: 1048576
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {memory: 64Mi}
+
+# --- Profile upload --------------------------------------------------------
+# BRouter accepts uploaded profiles (POST /brouter/profile, used by brouter-web) without any
+# authentication, stores one file per upload, never deletes them and lets anyone overwrite an
+# uploaded profile by its id. It is therefore disabled by default: the root filesystem is
+# read-only, so uploads fail, and the Ingress/HTTPRoute only publish the routing endpoint.
+customProfiles:
+  enabled: false
+  # Volume for uploaded profiles, mounted at /profiles2/customprofiles. Without a claim an emptyDir
+  # is used, which only works with a single replica.
+  existingClaim: ""
+  # Also publish /brouter/profile through the Ingress/HTTPRoute.
+  expose: false
+  # Delete uploaded profiles older than maxAgeDays (CronJob, requires existingClaim).
+  cleanup:
+    enabled: false
+    schedule: "42 2 * * *"
+    maxAgeDays: 7
+
+# --- Kubernetes plumbing ---------------------------------------------------
+serviceAccount:
+  create: true
+  # BRouter does not talk to the Kubernetes API.
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+
+# The image runs as user "brouter" (uid/gid 1000). fsGroup makes newly created volumes writable for
+# the download job (NFS ignores it; the exported directory must be writable for uid 1000).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 17777
+  annotations: {}
+
+# Only the routing endpoint is published: `GET /brouter?lonlats=...&profile=...`. `Exact` keeps the
+# upload (/brouter/profile) and the suspect manager (/brouter/suspects) cluster-internal.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: brouter.example.com
+      paths:
+        - path: /brouter
+          pathType: Exact
+  tls: []
+  #  - secretName: brouter-tls
+  #    hosts:
+  #      - brouter.example.com
+
+# Gateway API HTTPRoute (requires the Gateway API CRDs and a controller).
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs:
+    - name: gateway
+      sectionName: http
+  hostnames:
+    - brouter.example.com
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /brouter
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  limits:
+    memory: 1Gi
+
+# BRouter has no health endpoint. Startup and readiness compute a short route, so a pod only gets
+# traffic once segments and profiles actually work; liveness only checks the port, so a slow or
+# overloaded server is not restarted. Keep the route inside `segments.tiles`, both points on a
+# routable way (Zurich Enge -> Paradeplatz by default).
+probeRoute:
+  lonlats: "8.5310,47.3660|8.5390,47.3700"
+  profile: trekking
+startupProbe:
+  periodSeconds: 5
+  timeoutSeconds: 10
+  failureThreshold: 60
+readinessProbe:
+  periodSeconds: 30
+  timeoutSeconds: 10
+  failureThreshold: 3
+livenessProbe:
+  tcpSocket:
+    port: http
+  periodSeconds: 30
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+strategy: {}
+
+# Restrict ingress traffic to the pod (NetworkPolicyPeer entries; an empty list allows every source).
+networkPolicy:
+  enabled: false
+  allowFrom: []
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 80
+  # targetMemoryUtilizationPercentage: 80
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+# Escape hatches.
+volumes: []
+volumeMounts: []
+initContainers: []
+
+# Image used by `helm test` (pin a tag or digest).
+test:
+  image: busybox:1.37.0

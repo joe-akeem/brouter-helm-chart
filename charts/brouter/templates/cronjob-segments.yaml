@@ -1,0 +1,61 @@
+{{- if .Values.segments.update.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "brouter.fullname" . }}-segments
+  labels:
+    {{- include "brouter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: segments-update
+spec:
+  schedule: {{ .Values.segments.update.schedule | quote }}
+  {{- with .Values.segments.update.timeZone }}
+  timeZone: {{ . | quote }}
+  {{- end }}
+  suspend: {{ .Values.segments.update.suspend }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: {{ .Values.segments.update.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "brouter.labels" . | nindent 12 }}
+            app.kubernetes.io/component: segments-update
+        spec:
+          restartPolicy: Never
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          serviceAccountName: {{ include "brouter.serviceAccountName" . }}
+          automountServiceAccountToken: false
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            {{- include "brouter.segmentsContainer" (dict "root" . "name" "update-segments" "mode" "update" "resources" .Values.segments.update.resources) | nindent 12 }}
+          volumes:
+            - name: segments
+              {{- include "brouter.segmentsVolumeSource" . | nindent 14 }}
+            - name: scripts
+              configMap:
+                name: {{ include "brouter.fullname" . }}-scripts
+            - name: tmp
+              emptyDir: {}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

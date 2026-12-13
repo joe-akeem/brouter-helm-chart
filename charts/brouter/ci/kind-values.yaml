@@ -1,0 +1,9 @@
+# Used by CI in kind: locally built image, segments served from the runner (segments.baseUrl is
+# set on the command line).
+image:
+  repository: brouter-ci
+  tag: ci
+  pullPolicy: Never
+resources:
+  requests: {cpu: 50m, memory: 256Mi}
+  limits: {memory: 768Mi}
