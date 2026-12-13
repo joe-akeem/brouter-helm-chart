@@ -2,7 +2,7 @@ apiVersion: v2
 name: brouter
 description: BRouter, a configurable OSM-based routing engine for bicycles, hiking and more, with routing segments downloaded and kept up to date on a volume.
 type: application
-version: 1.0.0
+version: 1.0.1
 # BRouter release; the image tag defaults to this value.
 appVersion: "v1.7.10"
 kubeVersion: ">=1.27.0-0"

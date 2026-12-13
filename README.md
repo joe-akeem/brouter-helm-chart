@@ -13,12 +13,12 @@ A Helm chart for [BRouter](https://github.com/abrensch/brouter), the configurabl
 
 | Chart | BRouter | Image | Kubernetes |
 |---|---|---|---|
-| 1.0.0 | v1.7.10 | `ghcr.io/joe-akeem/brouter:v1.7.10` | >= 1.27 |
+| 1.0.1 | v1.7.10 | `ghcr.io/joe-akeem/brouter:v1.7.10` | >= 1.27 |
 
 ## Install
 
 ```sh
-helm install brouter oci://ghcr.io/joe-akeem/charts/brouter --version 1.0.0
+helm install brouter oci://ghcr.io/joe-akeem/charts/brouter --version 1.0.1
 kubectl port-forward svc/brouter 17777:17777
 curl "http://localhost:17777/brouter?lonlats=8.5310,47.3660%7C8.5390,47.3700&profile=trekking&format=geojson"
 ```
@@ -101,7 +101,7 @@ BRouter has not published release images since v1.7.8, so this repository builds
 ## Verifying signatures
 
 ```sh
-cosign verify ghcr.io/joe-akeem/charts/brouter:1.0.0 \
+cosign verify ghcr.io/joe-akeem/charts/brouter:1.0.1 \
   --certificate-identity-regexp '^https://github.com/joe-akeem/brouter-helm-chart/' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 cosign verify ghcr.io/joe-akeem/brouter:v1.7.10 \
