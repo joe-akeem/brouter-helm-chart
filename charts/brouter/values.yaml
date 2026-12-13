@@ -90,7 +90,7 @@ segments:
     activeDeadlineSeconds: 7200
     resources:
       requests: {cpu: 10m, memory: 32Mi}
-      limits: {memory: 64Mi}
+      limits: {memory: 256Mi}
 
   # Image running the download script (needs sh and curl).
   image:
@@ -100,9 +100,11 @@ segments:
     pullPolicy: IfNotPresent
   # Downloads below this size are treated as broken and discarded.
   minBytes: 1048576
+  # curl itself needs little, but the page cache of the file being written counts against the limit:
+  # with 64Mi the container was OOM-killed on a fast download.
   resources:
     requests: {cpu: 10m, memory: 32Mi}
-    limits: {memory: 64Mi}
+    limits: {memory: 256Mi}
 
 # --- Profile upload --------------------------------------------------------
 # BRouter accepts uploaded profiles (POST /brouter/profile, used by brouter-web) without any

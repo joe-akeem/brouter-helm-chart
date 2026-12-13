@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- Memory limit of the segment download (init container and update CronJob) raised from 64Mi to 256Mi: the page cache of the file being written counts against the limit, and the init container was OOM-killed on a fast download
+
 ## 1.0.0
 
 Rewrite of the chart (see "Upgrading from 0.x" in the README).
