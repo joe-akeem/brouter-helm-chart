@@ -69,7 +69,7 @@ jobs:
       - name: Week number for the segment cache
         id: week
         run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: segments
           key: segments-${{ env.TILE }}-${{ steps.week.outputs.week }}
