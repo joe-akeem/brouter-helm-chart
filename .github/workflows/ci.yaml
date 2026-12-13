@@ -111,6 +111,7 @@ jobs:
           kubectl -n smoke wait --for=condition=complete job/upd --timeout=5m
           kubectl -n smoke logs job/upd | tee upd.log
           grep -q "E5_N45: unchanged" upd.log
+          kubectl -n smoke rollout status deploy/t-brouter --timeout=5m
           kubectl -n smoke port-forward svc/t-brouter 17777:17777 &
           trap 'kill $!' EXIT
           sleep 3
@@ -127,6 +128,7 @@ jobs:
             --set segments.volume.create.enabled=true \
             --set customProfiles.enabled=true \
             --wait --timeout 5m
+          kubectl -n smoke rollout status deploy/t-brouter --timeout=5m
           kubectl -n smoke port-forward svc/t-brouter 17777:17777 &
           trap 'kill $!' EXIT
           sleep 3

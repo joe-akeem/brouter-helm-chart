@@ -2,6 +2,7 @@ suite: routing
 templates:
   - templates/ingress.yaml
   - templates/httproute.yaml
+  - templates/tests/test-route.yaml
 tests:
   - it: publishes only the routing endpoint through the Ingress
     template: templates/ingress.yaml
@@ -60,3 +61,13 @@ tests:
       - lengthEqual:
           path: spec.rules
           count: 2
+
+  - it: helm test computes the probe route with retries
+    template: templates/tests/test-route.yaml
+    asserts:
+      - matchRegex:
+          path: spec.containers[0].command[2]
+          pattern: "wget -q -T 15 .*\\n.*\\n"
+      - matchRegex:
+          path: spec.containers[0].command[2]
+          pattern: "url=\"http://RELEASE-NAME-brouter:17777/brouter\\?lonlats=8.5310,47.3660%7C8.5390,47.3700&profile=trekking&format=geojson\""

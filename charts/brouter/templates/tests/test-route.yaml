@@ -18,12 +18,18 @@ spec:
   containers:
     - name: route
       image: {{ .Values.test.image | quote }}
-      # Computes the probe route and checks that a GeoJSON track comes back.
+      # Computes the probe route and checks that a GeoJSON track comes back. Retries, because right
+      # after a rollout the Service may still route the first connection to a terminating pod.
       command:
         - sh
         - -c
-        - >-
-          wget -q -O - "http://{{ include "brouter.fullname" . }}:{{ .Values.service.port }}{{ include "brouter.probePath" . }}" | grep -q '"type": *"FeatureCollection"'
+        - |
+          url="http://{{ include "brouter.fullname" . }}:{{ .Values.service.port }}{{ include "brouter.probePath" . }}"
+          for i in 1 2 3 4 5 6; do
+            wget -q -T 15 -O - "$url" | grep -q '"type": *"FeatureCollection"' && exit 0
+            echo "attempt $i failed"; sleep 5
+          done
+          exit 1
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
