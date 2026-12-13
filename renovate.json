@@ -1,0 +1,32 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "BRouter release built into the image",
+      "fileMatch": ["^image/Dockerfile$"],
+      "matchStrings": ["ARG BROUTER_VERSION=(?<currentValue>v[0-9.]+)"],
+      "depNameTemplate": "abrensch/brouter",
+      "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "Images in values.yaml (helm test, segment download)",
+      "fileMatch": ["^charts/brouter/values\\.yaml$"],
+      "matchStrings": [
+        "image: (?<depName>busybox):(?<currentValue>[0-9.]+)",
+        "repository: (?<depName>curlimages/curl)\\n\\s+tag: \"(?<currentValue>[0-9.]+)\""
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDepNames": ["abrensch/brouter"],
+      "commitMessageTopic": "BRouter",
+      "description": "A BRouter update also needs BROUTER_COMMIT, appVersion and a check of lookups.dat against custom profiles",
+      "automerge": false
+    }
+  ]
+}

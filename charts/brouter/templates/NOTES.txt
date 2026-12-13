@@ -1,0 +1,18 @@
+BRouter {{ .Chart.AppVersion }} has been installed as "{{ include "brouter.fullname" . }}".
+Segments: {{ join ", " .Values.segments.tiles }}{{ if not (include "brouter.segmentsPersistent" .) }} (emptyDir: downloaded again on every pod start){{ end }}
+
+Try a route:
+{{- if .Values.ingress.enabled }}
+{{- with first .Values.ingress.hosts }}
+  curl "http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}{{ include "brouter.probePath" $ }}"
+{{- end }}
+{{- else }}
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "brouter.fullname" . }} 17777:{{ .Values.service.port }}
+  curl "http://localhost:17777{{ include "brouter.probePath" . }}"
+{{- end }}
+{{- if .Values.customProfiles.enabled }}
+
+WARNING: profile uploads are enabled (customProfiles.enabled). BRouter accepts them without
+authentication and lets anyone overwrite an uploaded profile.
+{{- if .Values.customProfiles.expose }} /brouter/profile is published through the Ingress/HTTPRoute.{{ end }}
+{{- end }}

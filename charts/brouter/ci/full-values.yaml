@@ -1,0 +1,44 @@
+# Exercises every optional template (render-only, not installed).
+replicaCount: 2
+image:
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+brouter:
+  maxThreads: 8
+  extraEnv:
+    - name: TZ
+      value: Europe/Zurich
+profiles:
+  extra:
+    my-mtb.brf: |
+      ---context:global
+      assign processUnusedTags = false
+segments:
+  tiles: [E5_N45, E10_N45]
+  volume:
+    create:
+      enabled: true
+      accessModes: [ReadWriteMany]
+  update:
+    enabled: true
+    timeZone: Europe/Zurich
+customProfiles:
+  enabled: true
+  existingClaim: uploads
+  expose: true
+  cleanup:
+    enabled: true
+ingress:
+  enabled: true
+  className: traefik
+  tls: [{secretName: t, hosts: [brouter.example.com]}]
+httpRoute:
+  enabled: true
+autoscaling:
+  enabled: true
+  targetMemoryUtilizationPercentage: 80
+podDisruptionBudget:
+  enabled: true
+networkPolicy:
+  enabled: true
+  allowFrom:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: traefik}}

@@ -1,0 +1,30 @@
+suite: profiles
+templates:
+  - templates/configmap-profiles.yaml
+tests:
+  - it: renders nothing without extra profiles
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: stores extra profiles verbatim
+    set:
+      profiles.extra:
+        my-mtb.brf: |
+          ---context:global
+          assign processUnusedTags = false
+    asserts:
+      - equal:
+          path: data["my-mtb.brf"]
+          value: |
+            ---context:global
+            assign processUnusedTags = false
+
+  - it: is not rendered with an existing ConfigMap
+    set:
+      profiles.extra: {a.brf: x}
+      profiles.existingConfigMap: mine
+      profiles.existingConfigMapKeys: [a.brf]
+    asserts:
+      - hasDocuments:
+          count: 0

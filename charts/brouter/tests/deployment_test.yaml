@@ -1,0 +1,214 @@
+suite: deployment
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: is hardened by default
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 1000
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: [ALL]
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+
+  - it: uses the appVersion as image tag and lets a digest win
+    set:
+      image.digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/joe-akeem/brouter@sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+  - it: defaults to the appVersion tag
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/joe-akeem/brouter:v1.7.10
+
+  - it: passes threads and JVM options
+    set:
+      brouter.maxThreads: 8
+      brouter.javaOpts: -Xmx2g
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MAXTHREADS, value: "8"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: JAVA_OPTS, value: "-Xmx2g"}
+
+  - it: probes with a real route request
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /brouter?lonlats=8.5310,47.3660%7C8.5390,47.3700&profile=trekking&format=geojson
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.httpGet.path
+          value: /brouter?lonlats=8.5310,47.3660%7C8.5390,47.3700&profile=trekking&format=geojson
+      - exists:
+          path: spec.template.spec.containers[0].livenessProbe.tcpSocket
+
+  - it: does not overlay /profiles2 and has no writable custom profile directory by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: profiles, mountPath: /profiles2}
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: customprofiles}
+          any: true
+
+  - it: mounts extra profiles file by file
+    set:
+      profiles.extra:
+        b.brf: "x"
+        a.brf: "y"
+        lookups.dat: "z"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: profiles, mountPath: /profiles2/a.brf, subPath: a.brf, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: profiles, mountPath: /profiles2/lookups.dat, subPath: lookups.dat, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: profiles, configMap: {name: RELEASE-NAME-brouter-profiles}}
+
+  - it: rolls the pods when profiles change
+    set:
+      profiles.extra: {a.brf: "1"}
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/profiles"]
+          value: e36f443a6999a0ffe42101754ae3eb10c6b3c3f10a90a77af2aff502c91c5e52
+
+  - it: mounts keys of an existing ConfigMap
+    set:
+      profiles.existingConfigMap: my-profiles
+      profiles.existingConfigMapKeys: [mtb-x.brf]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: profiles, mountPath: /profiles2/mtb-x.brf, subPath: mtb-x.brf, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: profiles, configMap: {name: my-profiles}}
+
+  - it: requires the keys of an existing ConfigMap
+    set:
+      profiles.existingConfigMap: my-profiles
+    asserts:
+      - failedTemplate:
+          errorPattern: existingConfigMapKeys
+
+  - it: rejects unsafe profile file names
+    set:
+      profiles.existingConfigMap: my-profiles
+      profiles.existingConfigMapKeys: [../etc/passwd]
+    asserts:
+      - failedTemplate:
+          errorPattern: use <name>.brf or lookups.dat
+
+  - it: uses an emptyDir and downloads segments without a volume
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: segments, emptyDir: {sizeLimit: 2Gi}}
+      - equal:
+          path: spec.template.spec.initContainers[0].command
+          value: [sh, /scripts/sync-segments.sh, missing]
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content: {name: SEGMENTS_TILES, value: E5_N45}
+
+  - it: joins several tiles
+    set:
+      segments.tiles: [E5_N45, E10_N45]
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content: {name: SEGMENTS_TILES, value: "E5_N45 E10_N45"}
+
+  - it: mounts the segments read-only in BRouter
+    set:
+      segments.volume.existingClaim: segs
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: segments, mountPath: /segments4, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: segments, persistentVolumeClaim: {claimName: segs}}
+
+  - it: mounts NFS
+    set:
+      segments.volume.nfs: {server: 10.0.0.1, path: /export/segments}
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: segments, nfs: {server: 10.0.0.1, path: /export/segments}}
+
+  - it: uses the created claim
+    set:
+      segments.volume.create.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: segments, persistentVolumeClaim: {claimName: RELEASE-NAME-brouter-segments}}
+
+  - it: rejects more than one segment volume
+    set:
+      segments.volume.existingClaim: segs
+      segments.volume.create.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: configure only one
+
+  - it: allows skipping the download with a persistent volume
+    set:
+      segments.volume.existingClaim: segs
+      segments.download.enabled: false
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+
+  - it: refuses to skip the download with an emptyDir
+    set:
+      segments.download.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: requires a persistent segment volume
+
+  - it: refuses the update job with an emptyDir
+    set:
+      segments.update.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: segments.update.enabled requires a persistent segment volume
+
+  - it: mounts a writable custom profile directory when uploads are enabled
+    set:
+      customProfiles.enabled: true
+      customProfiles.existingClaim: uploads
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: customprofiles, mountPath: /profiles2/customprofiles}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: customprofiles, persistentVolumeClaim: {claimName: uploads}}
+
