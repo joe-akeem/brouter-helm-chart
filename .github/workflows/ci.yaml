@@ -59,7 +59,7 @@ jobs:
           version: v4.1.4
       - uses: docker/setup-buildx-action@v4
       - name: Build the image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: image
           load: true
